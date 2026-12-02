@@ -1,0 +1,3 @@
+#!/bin/bash
+cd ~/orgwork
+tmt orgwork emacs -l ~/.emacs.d/bin/orgwork.el

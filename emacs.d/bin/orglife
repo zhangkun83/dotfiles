@@ -1,0 +1,3 @@
+#!/bin/bash
+cd ~/orglife
+tmt orglife emacs -l ~/.emacs.d/bin/orglife.el

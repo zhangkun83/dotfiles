@@ -1,0 +1,10 @@
+#!/bin/bash
+DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && realpath $(pwd) )"
+# rsyncd.conf uses paths relative to the home directory
+cd
+echo "################################"
+echo "Use"
+echo "  ssh <host> -4 -L 127.0.0.1:1873:127.0.0.1:1873 -o ExitOnForwardFailure=yes -t github/dotfiles/emacs.d/bin/ssh-tunnel-stub.py"
+echo "to create a tunnel for this rsyncd."
+echo "################################"
+rsync --daemon --config=$DIR/rsyncd.conf --no-detach

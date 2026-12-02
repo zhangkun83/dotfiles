@@ -1,0 +1,3 @@
+#!/bin/bash
+cd ~/scratch
+tmt scratch emacs -l ~/.emacs.d/bin/scratch.el

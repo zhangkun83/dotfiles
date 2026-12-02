@@ -1,0 +1,7 @@
+#!/bin/bash
+# Runs a command from $ZK_PROJECT_ROOT
+# matter what the current directory is.
+if [ -n "$ZK_PROJECT_ROOT" ]; then
+    cd "$ZK_PROJECT_ROOT"
+fi
+"$@"

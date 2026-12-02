@@ -1,0 +1,361 @@
+;;; zk-ai-gemini-agent.el --- Meeting notes sorting agent using Gemini LLM -*- lexical-binding: t; -*-
+
+(require 'zorg)
+(require 'zk-ai-gemini)
+(require 'request)
+(require 'cl-lib)
+(require 'subr-x)
+(require 'json)
+(require 'pulse)
+
+(defgroup zk-ai-gemini-agent nil
+  "Meeting notes sorting agent using Gemini."
+  :group 'zorg)
+
+(defvar-local zk-ai-gemini-agent--session-active-p nil
+  "Non-nil if the current Gemini session is managed by `zk-ai-gemini-agent`.")
+
+;;; Synchronous helper to query Gemini server
+(defun zk-ai-gemini-agent--query-gemini (prompt &optional sys-instruct model-level)
+  "Send a PROMPT synchronously to Gemini server at localhost:1880 and return response text."
+  (let* ((level (or model-level 'fast))
+         (model-name (zk-ai-gemini--get-model level))
+         (payload `((model . ,model-name)
+                    (contents . [((role . "user") (parts . [((text . ,prompt))]))])))
+         (payload (if sys-instruct
+                      (append `((system_instruction . ((parts . [((text . ,sys-instruct))])))) payload)
+                    payload))
+         (response (request
+                    "http://localhost:1880/generateContent"
+                    :type "POST"
+                    :headers '(("Content-Type" . "application/json"))
+                    :data (encode-coding-string (json-encode payload) 'utf-8)
+                    :parser (lambda () (decode-coding-string (buffer-string) 'utf-8))
+                    :sync t))
+         (data (request-response-data response))
+         (result-text nil))
+    (when data
+      (ignore-errors
+        (let* ((json-object-type 'alist)
+               (json-array-type 'list)
+               (json-key-type 'symbol)
+               (resp (json-read-from-string data))
+               (candidates (alist-get 'candidates resp))
+               (first-cand (elt candidates 0))
+               (content (alist-get 'content first-cand))
+               (parts (alist-get 'parts content))
+               (text (alist-get 'text (elt parts 0))))
+          (setq result-text (string-trim text)))))
+    result-text))
+
+(defun zk-ai-gemini-agent--strip-code-fences (str)
+  "Remove json or markdown code fences from STR."
+  (let ((s (string-trim (or str ""))))
+    (when (string-prefix-p "```" s)
+      (setq s (replace-regexp-in-string "^```[a-zA-Z0-9_-]*\n?" "" s))
+      (setq s (replace-regexp-in-string "\n?```$" "" s)))
+    (string-trim s)))
+
+(defun zk-ai-gemini-agent--highlight-sentence-in-buffer (buf start-pos target-text)
+  "Move cursor in BUF to TARGET-TEXT (searching from START-POS), select region, center, and flash a highlight."
+  (when (and buf (buffer-live-p buf) (not (string-empty-p target-text)))
+    (with-current-buffer buf
+      (goto-char (or start-pos (point-min)))
+      (when (re-search-forward (regexp-quote target-text) nil t)
+        (let ((beg (match-beginning 0))
+              (end (match-end 0)))
+          (unless noninteractive
+            (switch-to-buffer buf)
+            (goto-char beg)
+            (set-mark end)
+            (activate-mark)
+            (recenter)
+            (pulse-momentary-highlight-region beg end)
+            (redisplay)))))))
+
+(defun zk-ai-gemini-agent--convert-top-level-headings-to-second-level (text)
+  "Replace top-level headings starting with a single asterisk (^\\* ) with 2nd-level headings (^** )."
+  (replace-regexp-in-string "^\\*\\([^*]\\|$\\)" "**\\1" text))
+
+(defun zk-ai-gemini-agent--filter-out-top-level-headings (text)
+  "Remove any top-level heading lines starting with a single asterisk (^\\*[^*] or ^\\*$)
+when copying back from Gemini buffer, as top-level headings are reserved for prompts."
+  (let* ((lines (split-string text "\n"))
+         (filtered (cl-remove-if (lambda (line) (string-match-p "^\\*\\([^*]\\|$\\)" line)) lines)))
+    (string-join filtered "\n")))
+
+;;; Step 1.1: Remove agenda prompt sections directly in buffer
+(defun zk-ai-gemini-agent--clean-agenda-prompts-in-buffer (buf start-marker end-marker)
+  "If there is a line '- ---- -' under a back reference, remove it and the text above
+it up until the back reference after asking the user for confirmation directly in BUF."
+  (with-current-buffer buf
+    (let ((inhibit-read-only t))
+      (save-excursion
+        (goto-char start-marker)
+        (while (re-search-forward "^\\s-*RE:" end-marker t)
+          (let ((re-beg (line-beginning-position))
+                (re-end (line-end-position))
+                (re-line (buffer-substring-no-properties (line-beginning-position) (line-end-position)))
+                (prompt-beg nil)
+                (sep-end nil))
+            (forward-line 1)
+            (setq prompt-beg (point))
+            ;; Look forward for "- ---- -" before next RE: or heading or end-marker
+            (while (and (< (point) end-marker)
+                        (not (looking-at "^\\s-*RE:"))
+                        (not (looking-at "^\\*+"))
+                        (not sep-end))
+              (if (looking-at "^\\s-*-\\s-+----\\s-+-$")
+                  (progn
+                    (forward-line 1)
+                    (setq sep-end (point)))
+                (forward-line 1)))
+            (when sep-end
+              (let ((prompt-str (buffer-substring-no-properties prompt-beg sep-end)))
+                (zk-ai-gemini-agent--highlight-sentence-in-buffer buf re-beg re-line)
+                (if (y-or-n-p
+                     (format "Under back reference:\n  %s\nRemove agenda prompt text:\n%s\nConfirm deletion of agenda prompts? "
+                             re-line prompt-str))
+                    (progn
+                      (delete-region prompt-beg sep-end)
+                      (goto-char prompt-beg))
+                  (goto-char sep-end))))))))))
+
+(defun zk-ai-gemini-agent--parse-title-and-timestamp (text)
+  "Parse TEXT into a cons cell (PREFIX . DATE-STR), where PREFIX is the title
+string before any date/timestamp and DATE-STR is YYYY-MM-DD or nil."
+  (if (or (null text) (string-empty-p text))
+      (cons "" nil)
+    (let ((date-regexp "\\(?:<\\|\\[\\|(\\)?\\([0-9]\\{4\\}-[0-9]\\{2\\}-[0-9]\\{2\\}\\)\\(?:[^>\\])]*\\|\\b\\)?"))
+      (if (string-match date-regexp text)
+          (let ((date-str (match-string 1 text))
+                (prefix (string-trim (substring text 0 (match-beginning 0)))))
+            (when (string-empty-p prefix)
+              (setq prefix (string-trim (substring text (match-end 0)))))
+            (cons prefix date-str))
+        (cons (string-trim text) nil)))))
+
+;;; Step 1.6.1: Find target entry, call C-c l r to copy back reference, and replace invalid link
+(defun zk-ai-gemini-agent--find-and-copy-backref (heading-title)
+  "Search org note files using `org-map-entries` for entry matching pre-timestamp
+prefix of HEADING-TITLE, confirming by timestamp match, and call 'C-c l r'
+\(zk-org-copy-external-reference) to generate/copy back reference."
+  (let* ((parsed (zk-ai-gemini-agent--parse-title-and-timestamp heading-title))
+         (target-prefix (car parsed))
+         (target-date (cdr parsed))
+         (note-files (cl-remove-if-not
+                      (lambda (f)
+                        (let ((name (file-name-nondirectory f)))
+                          (and (not (string-prefix-p "." name))
+                               (not (string-prefix-p "#" name))
+                               (file-regular-p f))))
+                      (mapcar (lambda (f) (expand-file-name f (zk-zorg-directory)))
+                              (zk-zorg-list-note-files))))
+         (best-marker
+          (catch 'found-heading
+            (org-map-entries
+             (lambda ()
+               (let* ((raw-h (org-get-heading t t t t))
+                      (cand-parsed (zk-ai-gemini-agent--parse-title-and-timestamp raw-h))
+                      (cand-prefix (car cand-parsed))
+                      (cand-date (cdr cand-parsed)))
+                 (when (and (not (string-empty-p target-prefix))
+                            (not (string-empty-p cand-prefix))
+                            (string-equal-ignore-case target-prefix cand-prefix))
+                   (when (or (null target-date)
+                             (and cand-date (string= target-date cand-date)))
+                     (throw 'found-heading (copy-marker (point)))))))
+             nil
+             note-files)
+            nil)))
+    (when (and best-marker (markerp best-marker))
+      (with-current-buffer (marker-buffer best-marker)
+        (let ((inhibit-read-only t))
+          (save-excursion
+            (goto-char (marker-position best-marker))
+            (zk-org-get-external-reference)))))))
+
+(defun zk-ai-gemini-agent--resolve-generated-backrefs (response-text)
+  "Go over generated entries from RESPONSE-TEXT. For each back reference (\"RE:\"),
+locate target entry, run 'C-c l r' (zk-org-copy-external-reference) to generate/copy
+the reference, and replace the RE: line with the output of 'C-c l r' so that the
+timestamp is always neutralized."
+  (let* ((lines (split-string response-text "\n"))
+         (new-lines nil))
+    (dolist (line lines)
+      (if (string-match "^\\(\\s-*RE:\\s-+\\)\\(.*\\)$" line)
+          (let* ((prefix (match-string 1 line))
+                 (rest (string-trim (match-string 2 line)))
+                 (title-only (replace-regexp-in-string "\\[\\[.*\\]\\]" "" rest))
+                 (title-clean (string-trim (replace-regexp-in-string "\\[\\^?\\]" "" title-only)))
+                 (created-ref (zk-ai-gemini-agent--find-and-copy-backref title-clean)))
+            (if created-ref
+                (progn
+                  (message "Replaced back reference '%s' with '%s'" rest created-ref)
+                  (push (zk-org-neutralize-timestamp (concat prefix created-ref)) new-lines))
+              (push (zk-org-neutralize-timestamp line) new-lines)))
+        (push line new-lines)))
+    (string-join (nreverse new-lines) "\n")))
+
+;;; Step 1.6.2 & Additional Req 2 & Step 1.7: Side-by-side preview with direct full editing, "C-c C-c" to commit, "C-c C-g" to abort
+(defun zk-ai-gemini-agent--show-preview-and-commit
+    (orig-buf start-marker end-marker generated-entries-text)
+  "Show proposed content side-by-side with original org file, allow user to fully edit,
+and commit change when pressing 'C-c C-c' or abort with 'C-c C-g' (without saving to disk)."
+  (let* ((preview-buf-name "*Meeting Notes Sorting Preview*")
+         (preview-buf (get-buffer-create preview-buf-name)))
+    (with-current-buffer preview-buf
+      (erase-buffer)
+      (org-mode)
+      (insert generated-entries-text)
+      (goto-char (point-min))
+      (zk-zorg-configure-in-scope-buffer (copy-keymap zk-zorg-org-mode-keymap))
+      (local-set-key (kbd "C-c C-c")
+                     (lambda () (interactive) (throw 'zk-agent-preview-done 'commit)))
+      (local-set-key (kbd "C-c C-g")
+                     (lambda () (interactive) (throw 'zk-agent-preview-done 'abort)))
+      (local-set-key (kbd "C-c C-k")
+                     (lambda () (interactive) (throw 'zk-agent-preview-done 'abort))))
+    
+    (unless noninteractive
+      (delete-other-windows)
+      (switch-to-buffer orig-buf)
+      (goto-char start-marker)
+      (pulse-momentary-highlight-region start-marker end-marker)
+      (let ((preview-win (split-window-right)))
+        (select-window preview-win)
+        (switch-to-buffer preview-buf)))
+
+    (message "Review generated changes in right window. Press 'C-c C-c' to commit, or 'C-c C-g' to abort.")
+    (let ((action (if noninteractive
+                      'commit
+                    (catch 'zk-agent-preview-done
+                      (recursive-edit)))))
+      (if (eq action 'abort)
+          (progn
+            (unless noninteractive (delete-other-windows))
+            (message "Meeting notes sorting cancelled by user."))
+        ;; Commit changes directly into original buffer without saving to disk:
+        (let ((final-generated-text
+               (with-current-buffer preview-buf (buffer-string))))
+          (unless noninteractive (delete-other-windows))
+          (with-current-buffer orig-buf
+            (let ((inhibit-read-only t))
+              (save-excursion
+                (goto-char start-marker)
+                ;; Extract original unsorted headline string
+                (let* ((orig-headline-line
+                        (buffer-substring-no-properties
+                         (line-beginning-position) (line-end-position))))
+                  ;; Step 1.6.2: Copy generated entry back to original org file buffer,
+                  ;; keeping original unsorted entry heading while deleting the content covered by it.
+                  (delete-region start-marker end-marker)
+                  (goto-char start-marker)
+                  ;; Insert the original unsorted entry heading (with empty content)
+                  ;; followed by the newly sorted generated entries
+                  (insert orig-headline-line "\n\n"
+                          (string-trim final-generated-text) "\n")
+                  ;; Step 1.7: Delete original unsorted entry heading which has now become empty.
+                  (goto-char start-marker)
+                  (when (looking-at "^\\*+.*:tbs:")
+                    (delete-region (line-beginning-position)
+                                   (min (point-max) (1+ (line-end-position))))
+                    (message "Deleted empty unsorted entry headline."))))
+              ;; NOTE: Explicitly DO NOT call (save-buffer) per requirement: "never save them to disk."
+              (message "Successfully sorted and applied meeting notes to buffer (unsaved to disk)!" )))
+          (when (buffer-live-p preview-buf)
+            (kill-buffer preview-buf)))))))
+
+(defun zk-ai-gemini-agent--on-response-ready (session-buf orig-buf start-marker end-marker)
+  "Process Gemini output once response is ready, filtering out top-level headings reserved for prompts."
+  (with-current-buffer session-buf
+    (save-excursion
+      (goto-char (point-max))
+      (if (re-search-backward "^\\* Gemini\\s-*$" nil t)
+          (let* ((resp-start (match-end 0))
+                 (raw-resp-text (string-trim (buffer-substring-no-properties resp-start (point-max))))
+                 ;; Avoid copying top-level headings (* ...) as they are reserved for prompts
+                 (resp-text (zk-ai-gemini-agent--filter-out-top-level-headings raw-resp-text)))
+            ;; Step 1.6.1: Go over each generated entry & fix back references
+            (let ((resolved-text (zk-ai-gemini-agent--resolve-generated-backrefs resp-text)))
+              ;; Step 1.6.2 & Additional Req 2 & Step 1.7: Side-by-side preview & commit (never saving to disk)
+              (zk-ai-gemini-agent--show-preview-and-commit
+               orig-buf start-marker end-marker resolved-text)))
+        (error "Could not locate Gemini output in session buffer")))))
+
+;;; Step 1.5 & Orchestration: Main agent entry point
+;;;###autoload
+(defun zk-ai-gemini-agent-sort-meeting-notes ()
+  "Automate meeting notes sorting workflow for the zorg framework using Gemini.
+Triggered on active region of unsorted meeting notes.
+Applies cleanups directly to the original file buffer before inserting into Gemini buffer,
+avoids copying top-level headings back from Gemini buffer, and never saves edited files to disk."
+  (interactive)
+  (unless (use-region-p)
+    (user-error "Please select the meeting notes entry to be sorted as an active region."))
+  (let* ((orig-buf (current-buffer))
+         (start-marker (copy-marker (region-beginning)))
+         (end-marker (copy-marker (region-end) t)))
+    (deactivate-mark)
+    (message "Starting Gemini Meeting Notes Sorting Agent...")
+    
+    ;; Directly apply cleanups to the original file buffer before inserting into Gemini buffer:
+    ;; Step 1.1: Remove agenda prompts (- ---- -) directly in buffer with user confirmation
+    (zk-ai-gemini-agent--clean-agenda-prompts-in-buffer orig-buf start-marker end-marker)
+    
+    ;; Now extract the cleaned-up notes directly from the modified original file buffer:
+    (let ((raw-notes (with-current-buffer orig-buf
+                       (buffer-substring-no-properties start-marker end-marker))))
+      
+      ;; Step 1.5: Call C-c z c r to create Gemini session
+      (message "Creating Gemini session with C-c z c r...")
+      (let ((days (or zk-zorg-ai-gemini-recent-duration-days 180)))
+        (zk-zorg-ai-gemini-create-session-with-recent-notes days))
+      
+      (let ((session-buf (current-buffer)))
+        (setq-local zk-ai-gemini-agent--session-active-p t)
+        
+        ;; Call "C-c z p s" to insert prompt for sorting notes
+        (message "Inserting sort prompt with C-c z p s...")
+        (cl-letf (((symbol-function 'read-char-choice) (lambda (&rest _) ?s)))
+          (call-interactively 'zk-zorg-ai-gemini-insert-prompt))
+        
+        ;; Convert top-level headings (* ...) in cleaned notes to 2nd-level headings (** ...)
+        (let ((notes-for-gemini
+               (zk-ai-gemini-agent--convert-top-level-headings-to-second-level raw-notes)))
+          ;; Insert the pre-processed notes for sorting into Gemini session buffer
+          (goto-char (point-max))
+          (insert "\nConsider the following meeting notes entry to be sorted:\n"
+                  "#+begin_src org\n"
+                  notes-for-gemini
+                  "\n#+end_src\n"))
+        
+        ;; Call "C-j" to send prompt to Gemini for main sorting
+        (message "Sending prompt to Gemini with C-j...")
+        (call-interactively 'zk-ai-gemini-send)
+        
+        ;; Wait for Gemini response completion asynchronously
+        (if noninteractive
+            (progn
+              (while (with-current-buffer session-buf (eq zk-ai-gemini--state 'waiting-for-response))
+                (accept-process-output nil 0.5))
+              (zk-ai-gemini-agent--on-response-ready session-buf orig-buf start-marker end-marker))
+          (let ((timer nil))
+            (setq timer
+                  (run-with-timer
+                   0.5 0.5
+                   (lambda ()
+                     (when (buffer-live-p session-buf)
+                       (with-current-buffer session-buf
+                         (when (eq zk-ai-gemini--state 'ready)
+                           (cancel-timer timer)
+                           (message "Gemini response received! Extracting output...")
+                           (zk-ai-gemini-agent--on-response-ready
+                            session-buf orig-buf start-marker end-marker)))))))))))))
+
+;; Bind C-c z s in zk-zorg-keymap-base
+(when (boundp 'zk-zorg-keymap-base)
+  (define-key zk-zorg-keymap-base (kbd "C-c z s") 'zk-ai-gemini-agent-sort-meeting-notes))
+
+(provide 'zk-ai-gemini-agent)
+;;; zk-ai-gemini-agent.el ends here

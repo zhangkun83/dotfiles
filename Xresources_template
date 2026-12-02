@@ -1,0 +1,67 @@
+! DO NOT EDIT Xresources. It is generated from Xresources_template
+! Edit the template and run tools/process_template.py
+
+Emacs.pane.menubar.font: Liberation Sans 12
+Emacs.menu*.font: Liberation Sans 12
+Emacs.dialog*.font: Liberation Sans 12
+Emacs.useXIM: on
+Xft.antialias: 1
+Xft.dpi: %XFT_DPI%
+Xft.hinting: 0
+Xft.lcdfilter: lcddefault
+Xft.rgba: rgb
+Xcursor.theme: DMZ-Black
+Xcursor.size: %XCURSOR_SIZE%
+
+!Make urxvt not intercept Contrl-Shift
+URxvt*iso14755: False
+
+!Unset urxvt Meta-s hotkey (originally bound to scrollback search) as it
+!masks off Ctrl-Meta-s (emacs isearch-forward-regexp)
+URxvt.keysym.Meta-s: builtin-string:
+
+! Base16 Summerfruit Light
+! Scheme: Christopher Corley (http://christop.club/)
+
+#define base00 #ffffff
+#define base01 #e0e0e0
+#define base02 #d0d0d0
+#define base03 #b0b0b0
+#define base04 #000000
+#define base05 #101010
+#define base06 #151515
+#define base07 #202020
+#define base08 #ff0086
+#define base09 #fd8900
+#define base0A #aba800
+#define base0B #00c918
+#define base0C #1faaaa
+#define base0D #3777e6
+#define base0E #ad00a1
+#define base0F #cc6633
+
+URxvt*foreground:   base05
+#ifdef background_opacity
+URxvt*background:   [background_opacity]base00
+#else
+URxvt*background:   base00
+#endif
+URxvt*cursorColor:  base05
+
+URxvt*color0:       base05
+URxvt*color1:       base08
+URxvt*color2:       base0B
+URxvt*color3:       base0A
+URxvt*color4:       base0D
+URxvt*color5:       base0E
+URxvt*color6:       base0C
+URxvt*color7:       base00
+
+URxvt*color8:       base07
+URxvt*color9:       base09
+URxvt*color10:      base01
+URxvt*color11:      base02
+URxvt*color12:      base04
+URxvt*color13:      base06
+URxvt*color14:      base0F
+URxvt*color15:      base03
