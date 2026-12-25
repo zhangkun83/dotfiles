@@ -197,11 +197,11 @@ timestamp is always neutralized."
         (push line new-lines)))
     (string-join (nreverse new-lines) "\n")))
 
-;;; Step 1.6.2 & Additional Req 2 & Step 1.7: Side-by-side preview with direct full editing, "C-c C-c" to commit, "C-c C-g" to abort
+;;; Step 1.6.2 & Additional Req 2 & Step 1.7: Side-by-side preview with direct full editing, "C-c C-c" to commit
 (defun zk-ai-gemini-agent--show-preview-and-commit
     (orig-buf start-marker end-marker generated-entries-text)
   "Show proposed content side-by-side with original org file, allow user to fully edit,
-and commit change when pressing 'C-c C-c' or abort with 'C-c C-g' (without saving to disk)."
+and commit change when pressing 'C-c C-c'."
   (let* ((preview-buf-name "*Meeting Notes Sorting Preview*")
          (preview-buf (get-buffer-create preview-buf-name)))
     (with-current-buffer preview-buf
@@ -211,12 +211,8 @@ and commit change when pressing 'C-c C-c' or abort with 'C-c C-g' (without savin
       (goto-char (point-min))
       (zk-zorg-configure-in-scope-buffer (copy-keymap zk-zorg-org-mode-keymap))
       (local-set-key (kbd "C-c C-c")
-                     (lambda () (interactive) (throw 'zk-agent-preview-done 'commit)))
-      (local-set-key (kbd "C-c C-g")
-                     (lambda () (interactive) (throw 'zk-agent-preview-done 'abort)))
-      (local-set-key (kbd "C-c C-k")
-                     (lambda () (interactive) (throw 'zk-agent-preview-done 'abort))))
-    
+                     (lambda () (interactive) (throw 'zk-agent-preview-done 'commit))))
+
     (unless noninteractive
       (delete-other-windows)
       (switch-to-buffer orig-buf)
@@ -226,15 +222,12 @@ and commit change when pressing 'C-c C-c' or abort with 'C-c C-g' (without savin
         (select-window preview-win)
         (switch-to-buffer preview-buf)))
 
-    (message "Review generated changes in right window. Press 'C-c C-c' to commit, or 'C-c C-g' to abort.")
+    (message "Review generated changes in right window. Press 'C-c C-c' to commit.")
     (let ((action (if noninteractive
                       'commit
                     (catch 'zk-agent-preview-done
                       (recursive-edit)))))
-      (if (eq action 'abort)
-          (progn
-            (unless noninteractive (delete-other-windows))
-            (message "Meeting notes sorting cancelled by user."))
+      (when (eq action 'commit)
         ;; Commit changes directly into original buffer without saving to disk:
         (let ((final-generated-text
                (with-current-buffer preview-buf (buffer-string))))
